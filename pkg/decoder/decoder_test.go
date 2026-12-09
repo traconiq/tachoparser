@@ -1,7 +1,12 @@
 package decoder
 
 import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -1378,5 +1383,141 @@ func TestDecodeVuOverviewSecondGen(t *testing.T) {
 		if !reflect.DeepEqual(testCase.expected, *ii) {
 			t.Fatalf("vu overview 2nd gen failure: %v should be %v", ii, testCase.expected)
 		}
+	}
+}
+
+func TestGeoCoordinatesDecodeAndJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		coords    GeoCoordinates
+		wantLon   float64
+		wantLat   float64
+		isUnknown bool
+	}{
+		{
+			name: "Noirmoutier West longitude negative degrees and minutes (-2 deg 08.2 min, +46 deg 59.5 min)",
+			coords: GeoCoordinates{
+				Latitude:  [3]byte{0x00, 0xb6, 0x03}, // +46595 -> 46 + 59.5/60 = 46.9916667
+				Longitude: [3]byte{0xff, 0xf7, 0xde}, // -2082  -> -(2 + 8.2/60) = -2.1366667
+			},
+			wantLon: -(2.0 + 8.2/60.0),
+			wantLat: 46.0 + 59.5/60.0,
+		},
+		{
+			name: "Between 0 and -1 degree West (-0 deg 34.8 min, +51 deg 30.0 min)",
+			coords: GeoCoordinates{
+				Latitude:  [3]byte{0x00, 0xc8, 0x64}, // +51300 -> 51.5
+				Longitude: [3]byte{0xff, 0xfe, 0xa4}, // -348   -> -(0 + 34.8/60) = -0.58
+			},
+			wantLon: -0.58,
+			wantLat: 51.5,
+		},
+		{
+			name: "Southern and Western hemisphere (-34 deg 36.2 min, -58 deg 22.9 min)",
+			coords: GeoCoordinates{
+				Latitude:  [3]byte{0xff, 0x79, 0xbc}, // -34372 -> -(34 + 37.2/60)
+				Longitude: [3]byte{0xff, 0x1c, 0x9b}, // -58213 -> -(58 + 21.3/60)
+			},
+			wantLon: -(58.0 + 21.3/60.0),
+			wantLat: -(34.0 + 37.2/60.0),
+		},
+		{
+			name: "Unknown GNSS position sentinel 0x7FFFFF",
+			coords: GeoCoordinates{
+				Latitude:  [3]byte{0x7f, 0xff, 0xff},
+				Longitude: [3]byte{0x7f, 0xff, 0xff},
+			},
+			isUnknown: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.coords.IsUnknown() != tc.isUnknown {
+				t.Fatalf("IsUnknown() = %v, want %v", tc.coords.IsUnknown(), tc.isUnknown)
+			}
+			rawJSON, err := json.Marshal(tc.coords)
+			if err != nil {
+				t.Fatalf("MarshalJSON failed: %v", err)
+			}
+			if tc.isUnknown {
+				wantJSON := `{"longitude":null,"latitude":null}`
+				if string(rawJSON) != wantJSON {
+					t.Fatalf("MarshalJSON = %s, want %s", string(rawJSON), wantJSON)
+				}
+				var roundTrip GeoCoordinates
+				if err := json.Unmarshal(rawJSON, &roundTrip); err != nil {
+					t.Fatalf("UnmarshalJSON null failed: %v", err)
+				}
+				if roundTrip != tc.coords {
+					t.Fatalf("round-trip unknown = %+v, want %+v", roundTrip, tc.coords)
+				}
+				return
+			}
+
+			lon, lat := tc.coords.Decode()
+			if math.Abs(lon-tc.wantLon) > 1e-6 || math.Abs(lat-tc.wantLat) > 1e-6 {
+				t.Fatalf("Decode() = (%v, %v), want (%v, %v)", lon, lat, tc.wantLon, tc.wantLat)
+			}
+
+			var roundTrip GeoCoordinates
+			if err := json.Unmarshal(rawJSON, &roundTrip); err != nil {
+				t.Fatalf("UnmarshalJSON failed: %v", err)
+			}
+			if roundTrip != tc.coords {
+				t.Fatalf("round-trip bytes = %+v, want %+v", roundTrip, tc.coords)
+			}
+		})
+	}
+}
+
+func TestMonthYearUnsetNoWarn(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	for _, my := range []MonthYear{nil, {}, {0xff, 0xff}, {0x00, 0x00}} {
+		m, y := my.Decode()
+		if m != 0 || y != 0 {
+			t.Fatalf("Decode(%x) = (%d, %d), want (0, 0)", my, m, y)
+		}
+		b, err := json.Marshal(my)
+		if err != nil {
+			t.Fatalf("MarshalJSON(%x) failed: %v", my, err)
+		}
+		if string(b) != `{"month":0,"year":0}` {
+			t.Fatalf("MarshalJSON(%x) = %s, want {\"month\":0,\"year\":0}", my, string(b))
+		}
+	}
+	if strings.Contains(logBuf.String(), "could not decode month year") {
+		t.Fatalf("unexpected log warning on unset MonthYear: %s", logBuf.String())
+	}
+}
+
+func TestCardWithCompanyActivityData(t *testing.T) {
+	// 1 record of 46 bytes + 2-byte pointer = 48 bytes
+	rec := []byte{
+		0x02,                   // CompanyActivityType: VU downloading
+		0x5e, 0x7b, 0xf0, 0x80, // CompanyActivityTime
+		0x04, 0x11, // FullCardNumber: company card (4), France (0x11)
+		'4', '0', '4', '0', '3', '3', '9', '2', '1', '1', '1', 'F', '0', '5', '0', '0',
+		0x11, 0x01, // VehicleRegistrationIdentification: France (0x11), code page 1
+		'G', 'Z', '-', '6', '3', '3', '-', 'E', 'R', ' ', ' ', ' ', ' ',
+		0x5e, 0x77, 0x8b, 0x80, // DownloadPeriodBegin
+		0x5e, 0x7b, 0xf0, 0x80, // DownloadPeriodEnd
+	}
+	payload := append([]byte{0x00, 0x00}, rec...)
+	tlv := append([]byte{0x05, 0x0d, 0x02, 0x00, byte(len(payload))}, payload...)
+	card := &Card{}
+	if _, err := UnmarshalTLV(tlv, card); err != nil {
+		t.Fatalf("UnmarshalTLV company activity failed: %v", err)
+	}
+	if len(card.CompanyActivityDataSecondGen.CompanyActivityRecords) != 1 {
+		t.Fatalf("got %d company activity records, want 1", len(card.CompanyActivityDataSecondGen.CompanyActivityRecords))
+	}
+	got := card.CompanyActivityDataSecondGen.CompanyActivityRecords[0]
+	if got.CompanyActivityType != 2 || got.VehicleRegistrationInformation.VehicleRegistrationNumber.String() != "GZ-633-ER" {
+		t.Fatalf("unexpected company activity record: %+v", got)
 	}
 }

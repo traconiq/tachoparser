@@ -88,6 +88,10 @@ type Card struct {
 	CardControlActivityDataRecordFirstGenSignature                        SignatureFirstGen                                   `tlv:"tag=0x050801" json:"card_control_activity_data_record_1_sig,omitempty"`
 	CardControlActivityDataRecordSecondGen                                CardControlActivityDataRecord                       `tlv:"tag=0x050802" json:"card_control_activity_data_record_2,omitempty"`
 	CardControlActivityDataRecordSecondGenSignature                       SignatureSecondGen                                  `tlv:"tag=0x050803" json:"card_control_activity_data_record_2_sig,omitempty"`
+	CompanyActivityDataFirstGen                                           CompanyActivityData                                 `tlv:"tag=0x050d00" json:"company_activity_data_1,omitempty"`
+	CompanyActivityDataFirstGenSignature                                  SignatureFirstGen                                   `tlv:"tag=0x050d01" json:"company_activity_data_1_sig,omitempty"`
+	CompanyActivityDataSecondGen                                          CompanyActivityData                                 `tlv:"tag=0x050d02" json:"company_activity_data_2,omitempty"`
+	CompanyActivityDataSecondGenSignature                                 SignatureSecondGen                                  `tlv:"tag=0x050d03" json:"company_activity_data_2_sig,omitempty"`
 	LastCardDownloadFirstGen                                              LastCardDownload                                    `tlv:"tag=0x050e00" json:"last_card_download_1,omitempty"`
 	LastCardDownloadFirstGenSignature                                     SignatureFirstGen                                   `tlv:"tag=0x050e01" json:"last_card_download_1_sig,omitempty"`
 	LastCardDownloadSecondGen                                             LastCardDownload                                    `tlv:"tag=0x050e02" json:"last_card_download_2,omitempty"`
@@ -1966,6 +1970,26 @@ type CertificationAuthorityKID struct {
 	CaIdentifier    byte    // fix 01
 }
 
+// Appendix 1 2.46
+type CompanyActivityData struct {
+	Verified                   bool                    `aper:"-" json:"verified"`
+	CompanyPointerNewestRecord uint16                  `json:"company_pointer_newest_record"`
+	CompanyActivityRecords     []CompanyActivityRecord `json:"company_activity_records"`
+}
+
+// Appendix 1 2.48
+type CompanyActivityRecord struct {
+	CompanyActivityType            CompanyActivityType               `json:"company_activity_type"`
+	CompanyActivityTime            TimeReal                          `json:"company_activity_time"`
+	CardNumberInformation          FullCardNumber                    `json:"card_number_information"`
+	VehicleRegistrationInformation VehicleRegistrationIdentification `json:"vehicle_registration_information"`
+	DownloadPeriodBegin            TimeReal                          `json:"download_period_begin"`
+	DownloadPeriodEnd              TimeReal                          `json:"download_period_end"`
+}
+
+// Appendix 1 2.49
+type CompanyActivityType byte
+
 // Appendix 1 2.53
 type ControlType byte
 
@@ -2158,7 +2182,14 @@ type ExtendedSerialNumberSecondGen struct {
 
 type MonthYear BCDString // helper type for json marshaling
 
+func (my MonthYear) IsUnset() bool {
+	return (my[0] == 0x00 && my[1] == 0x00) || (my[0] == 0xff && my[1] == 0xff)
+}
+
 func (my MonthYear) Decode() (month int, year int) {
+	if my.IsUnset() {
+		return 0, 0
+	}
 	b := make(BCDString, len(my))
 	copy(b, my)
 	myi, _ := b.Decode()
@@ -2168,12 +2199,17 @@ func (my MonthYear) Decode() (month int, year int) {
 }
 
 func (my MonthYear) MarshalJSON() ([]byte, error) {
+	if my.IsUnset() {
+		return json.Marshal(struct {
+			Month int `json:"month"`
+			Year  int `json:"year"`
+		}{})
+	}
 	b := make(BCDString, len(my))
 	copy(b, my)
 	myi, err := b.Decode()
 	if err != nil {
 		log.Printf("warn: could not decode month year: %v", err)
-		// return []byte{}, err
 	}
 	s := struct {
 		Month int `json:"month"`
@@ -2207,43 +2243,70 @@ type GeoCoordinates struct {
 	Longitude [3]byte
 }
 
+const geoCoordinateUnknown int32 = 0x7fffff
+
+func decodeGeoRaw(b [3]byte) int32 {
+	v := int32(b[0])<<16 | int32(b[1])<<8 | int32(b[2])
+	if (b[0] & 0x80) != 0 {
+		v |= -1 << 24
+	}
+	return v
+}
+
+func decodeGeoComponent(raw int32) float64 {
+	if raw == geoCoordinateUnknown {
+		return 0
+	}
+	neg := raw < 0
+	absVal := raw
+	if neg {
+		absVal = -absVal
+	}
+	deg := absVal / 1000
+	minTen := absVal % 1000
+	coord := float64(deg) + (float64(minTen)/10.0)/60.0
+	if neg {
+		coord = -coord
+	}
+	return coord
+}
+
+func encodeGeoComponent(coord float64) [3]byte {
+	neg := coord < 0
+	absCoord := math.Abs(coord)
+	deg := int32(math.Floor(absCoord))
+	minTen := int32(math.Round((absCoord - float64(deg)) * 600.0))
+	if minTen >= 600 {
+		deg++
+		minTen -= 600
+	}
+	encoded := deg*1000 + minTen
+	if neg && encoded != 0 {
+		encoded = -encoded
+	}
+	return [3]byte{byte(encoded >> 16), byte(encoded >> 8), byte(encoded)}
+}
+
+// IsUnknown reports whether either coordinate carries the Annex IC 0x7FFFFF
+// sentinel indicating an unknown or unavailable GNSS position.
+func (g GeoCoordinates) IsUnknown() bool {
+	return decodeGeoRaw(g.Latitude) == geoCoordinateUnknown || decodeGeoRaw(g.Longitude) == geoCoordinateUnknown
+}
+
 func (g GeoCoordinates) Decode() (lon float64, lat float64) {
-	// TODO what happens for negative values? Probably in this case, the first byte has to be 0xff
-	// check the leftmost bit in the first byte:
-	fillByte := byte(0x00)
-	if (g.Latitude[0] & 0x80) > 0 {
-		fillByte = 0xff
+	if g.IsUnknown() {
+		return 0, 0
 	}
-	bLat := bytes.NewBuffer([]byte{fillByte, g.Latitude[0], g.Latitude[1], g.Latitude[2]})
-	var latVal int32
-	binary.Read(bLat, binary.BigEndian, &latVal)
-	fillByte = byte(0x00)
-	if (g.Longitude[0] & 0x80) > 0 {
-		fillByte = 0xff
-	}
-	bLon := bytes.NewBuffer([]byte{fillByte, g.Longitude[0], g.Longitude[1], g.Longitude[2]})
-	var lonVal int32
-	binary.Read(bLon, binary.BigEndian, &lonVal)
-	// lon and lat are DDDMM.M * 10, probably the most inconvenient and uncommon format for lon/lat
-	lonStr := fmt.Sprintf("%+07d", lonVal)
-	latStr := fmt.Sprintf("%+07d", latVal)
-	// log.Printf("lonstr: %v", lonStr)
-	if len(lonStr) == 7 && len(latStr) == 7 {
-		if deg, err := strconv.ParseInt(lonStr[0:4], 10, 32); err == nil {
-			if minTen, err := strconv.ParseInt(lonStr[4:7], 10, 32); err == nil {
-				lon = float64(deg) + (float64(minTen)/10.0)/60.0
-			}
-		}
-		if deg, err := strconv.ParseInt(latStr[0:4], 10, 32); err == nil {
-			if minTen, err := strconv.ParseInt(latStr[4:7], 10, 32); err == nil {
-				lat = float64(deg) + (float64(minTen)/10.0)/60.0
-			}
-		}
-	}
-	return
+	return decodeGeoComponent(decodeGeoRaw(g.Longitude)), decodeGeoComponent(decodeGeoRaw(g.Latitude))
 }
 
 func (g GeoCoordinates) MarshalJSON() ([]byte, error) {
+	if g.IsUnknown() {
+		return json.Marshal(struct {
+			Longitude *float64 `json:"longitude"`
+			Latitude  *float64 `json:"latitude"`
+		}{})
+	}
 	lon, lat := g.Decode()
 	return json.Marshal(struct {
 		Longitude float64 `json:"longitude"`
@@ -2256,46 +2319,21 @@ func (g GeoCoordinates) MarshalJSON() ([]byte, error) {
 
 func (g *GeoCoordinates) UnmarshalJSON(data []byte) error {
 	s := struct {
-		Longitude float64 `json:"longitude"`
-		Latitude  float64 `json:"latitude"`
+		Longitude *float64 `json:"longitude"`
+		Latitude  *float64 `json:"latitude"`
 	}{}
-	err := json.Unmarshal(data, &s)
-	if err != nil {
+	if err := json.Unmarshal(data, &s); err != nil {
 		return err
 	}
-	// TODO
-	degLon := int(math.Trunc(s.Longitude))
-	degLat := int(math.Trunc(s.Latitude))
-	minTenLon := int(math.Round((s.Longitude - math.Trunc(s.Longitude)) * 600))
-	minTenLat := int(math.Round((s.Latitude - math.Trunc(s.Latitude)) * 600))
-	lon := degLon*1000 + minTenLon
-	lat := degLat*1000 + minTenLat
-
-	if lat >= -90000 && lat <= 180001 && lon >= -180000 && lon <= 180001 {
-		valLon := int32(lon)
-		valLat := int32(lat)
-		bufLon := make([]byte, 0, 4)
-		bLon := bytes.NewBuffer(bufLon)
-		binary.Write(bLon, binary.BigEndian, valLon)
-		resBytesLon := bLon.Bytes()
-		if len(resBytesLon) < 3 {
-			return errors.New("could not decode geo lon value")
-		}
-		g.Longitude[0] = resBytesLon[1]
-		g.Longitude[1] = resBytesLon[2]
-		g.Longitude[2] = resBytesLon[3]
-		bufLat := make([]byte, 0, 4)
-		bLat := bytes.NewBuffer(bufLat)
-		binary.Write(bLat, binary.BigEndian, valLat)
-		resBytesLat := bLon.Bytes()
-		if len(resBytesLat) < 3 {
-			return errors.New("could not decode geo lat value")
-		}
-		g.Latitude[0] = resBytesLat[1]
-		g.Latitude[1] = resBytesLat[2]
-		g.Latitude[2] = resBytesLat[3]
+	if s.Longitude == nil || s.Latitude == nil {
+		g.Longitude = [3]byte{0x7f, 0xff, 0xff}
+		g.Latitude = [3]byte{0x7f, 0xff, 0xff}
+		return nil
 	}
-
+	if *s.Latitude >= -90.0 && *s.Latitude <= 90.0 && *s.Longitude >= -180.0 && *s.Longitude <= 180.0 {
+		g.Longitude = encodeGeoComponent(*s.Longitude)
+		g.Latitude = encodeGeoComponent(*s.Latitude)
+	}
 	return nil
 }
 

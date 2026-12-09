@@ -736,8 +736,31 @@ type VuConfiguration struct {
 }
 
 // Appendix 1 2.1
+// ActivityChangeInfo encodes a 16-bit word `scpaattttttttttt`B.
+//
+// For VU Data Memory recordings the bits always mean:
+//
+//	s  - 0: DRIVER, 1: CO-DRIVER
+//	c  - 0: SINGLE, 1: CREW
+//	p  - 0: card INSERTED, 1: card NOT INSERTED
+//	aa - 00: BREAK/REST, 01: AVAILABILITY, 10: WORK, 11: DRIVING
+//	t  - minutes since 00:00 that day
+//
+// For Driver/Workshop Card recordings the same layout applies while the card
+// is inserted (p=0). When the card is withdrawn (p=1), Annex IC Appendix 1 §2.1
+// redefines bit c as Following activity status (0=UNKNOWN, 1=KNOWN/manual) and
+// makes aa irrelevant when p=1 and c=0. Use DecodeCard() (or the card JSON path
+// via CardActivityDailyRecord.MarshalJSON) for that interpretation; Decode()
+// and ActivityChangeInfo.MarshalJSON keep the raw VU/slot bit semantics for
+// backward compatibility.
 type ActivityChangeInfo [2]byte
 
+// DecodedActivityChangeInfo is the raw bitfield decode used by VU recordings
+// and by ActivityChangeInfo.MarshalJSON.
+//
+// WorkType: 0=BREAK/REST, 1=AVAILABILITY, 2=WORK, 3=DRIVING.
+// Team is the raw c bit (VU: SINGLE/CREW). On driver cards when CardPresent is
+// false, the same bit means UNKNOWN/KNOWN — prefer DecodeCard() there.
 type DecodedActivityChangeInfo struct {
 	Driver      bool `json:"driver"`
 	Team        bool `json:"team"`
@@ -746,14 +769,25 @@ type DecodedActivityChangeInfo struct {
 	Minutes     int  `json:"minutes"`
 }
 
+// DecodedCardActivityChangeInfo is the driver/workshop card interpretation of
+// ActivityChangeInfo (Annex IC Appendix 1 §2.1). Existing fields match Decode()
+// for backward compatibility; ActivityKnown / WorkTypeRelevant clarify the
+// withdrawn-card (p=1) case.
+type DecodedCardActivityChangeInfo struct {
+	Driver      bool `json:"driver"`
+	Team        bool `json:"team"`
+	CardPresent bool `json:"card_present"`
+	WorkType    byte `json:"work_type"`
+	Minutes     int  `json:"minutes"`
+	// ActivityKnown is set only when CardPresent is false: false=UNKNOWN,
+	// true=KNOWN (manually entered). Omitted while the card is inserted.
+	ActivityKnown *bool `json:"activity_known,omitempty"`
+	// WorkTypeRelevant is set only when CardPresent is false: false when the
+	// withdrawn period is UNKNOWN (aa not relevant), true when KNOWN.
+	WorkTypeRelevant *bool `json:"work_type_relevant,omitempty"`
+}
+
 func (a ActivityChangeInfo) Decode() DecodedActivityChangeInfo {
-	// this is a bit field
-	// scpaattttttttttt
-	// s - 0: driver, 1: codriver
-	// c - 0: one man, 1: team
-	// p - 0: data inserted, 1: no data
-	// aa - 00: break, 01: on duty, 10: work, 11: drive
-	// ttttttttttt - minutes since 0:00 that day
 	var v uint16
 	b := bytes.NewBuffer([]byte{a[0], a[1]})
 	binary.Read(b, binary.BigEndian, &v)
@@ -762,14 +796,53 @@ func (a ActivityChangeInfo) Decode() DecodedActivityChangeInfo {
 	cardPresent := (v & 0x2000) == 0
 	workType := byte((v & 0x1800) >> 11) // 00011000 00000000
 	minutes := int(v & 0x07FF)
-	s := DecodedActivityChangeInfo{
+	return DecodedActivityChangeInfo{
 		Driver:      driver,
 		Team:        team,
 		CardPresent: cardPresent,
 		WorkType:    workType,
 		Minutes:     minutes,
 	}
-	return s
+}
+
+// DecodeCard interprets the word as a Driver/Workshop Card recording.
+// When the card is inserted it matches Decode(); when withdrawn it exposes
+// ActivityKnown / WorkTypeRelevant per Annex IC Appendix 1 §2.1.
+func (a ActivityChangeInfo) DecodeCard() DecodedCardActivityChangeInfo {
+	raw := a.Decode()
+	out := DecodedCardActivityChangeInfo{
+		Driver:      raw.Driver,
+		Team:        raw.Team,
+		CardPresent: raw.CardPresent,
+		WorkType:    raw.WorkType,
+		Minutes:     raw.Minutes,
+	}
+	if !raw.CardPresent {
+		known := raw.Team
+		relevant := known
+		out.ActivityKnown = &known
+		out.WorkTypeRelevant = &relevant
+	}
+	return out
+}
+
+// CardActivityKnown reports whether a withdrawn card period is KNOWN (manual).
+// ok is false while the card is inserted (bit c then means SINGLE/CREW).
+func (d DecodedActivityChangeInfo) CardActivityKnown() (known bool, ok bool) {
+	if d.CardPresent {
+		return false, false
+	}
+	return d.Team, true
+}
+
+// CardWorkTypeRelevant reports whether WorkType is meaningful for a card
+// recording. While the card is inserted it is always true; while withdrawn it
+// is true only for KNOWN (manually entered) activities.
+func (d DecodedActivityChangeInfo) CardWorkTypeRelevant() bool {
+	if d.CardPresent {
+		return true
+	}
+	return d.Team
 }
 
 func (a ActivityChangeInfo) MarshalJSON() ([]byte, error) {
@@ -830,6 +903,30 @@ type CardActivityDailyRecord struct {
 	ActivityDailyPresenceCounter DailyPresenceCounter    `aper:"size=2" json:"activity_daily_presence_counter"`
 	ActivityDayDistance          Distance                `json:"activity_day_distance"`
 	ActivityChangeInfo           []ActivityChangeInfo    `aper:"size=1..1440" json:"activity_change_info"`
+}
+
+// MarshalJSON serializes ActivityChangeInfo with card-specific withdrawn-period
+// helpers (activity_known / work_type_relevant) while leaving VU JSON unchanged.
+func (r CardActivityDailyRecord) MarshalJSON() ([]byte, error) {
+	changes := make([]DecodedCardActivityChangeInfo, len(r.ActivityChangeInfo))
+	for i, change := range r.ActivityChangeInfo {
+		changes[i] = change.DecodeCard()
+	}
+	return json.Marshal(struct {
+		ActivityPreviousRecordLength CardActivityLengthRange        `json:"activity_previous_record_length"`
+		ActivityRecordLength         CardActivityLengthRange        `json:"activity_record_length"`
+		ActivityRecordDate           TimeReal                       `json:"activity_record_date"`
+		ActivityDailyPresenceCounter DailyPresenceCounter           `json:"activity_daily_presence_counter"`
+		ActivityDayDistance          Distance                       `json:"activity_day_distance"`
+		ActivityChangeInfo           []DecodedCardActivityChangeInfo `json:"activity_change_info"`
+	}{
+		ActivityPreviousRecordLength: r.ActivityPreviousRecordLength,
+		ActivityRecordLength:         r.ActivityRecordLength,
+		ActivityRecordDate:           r.ActivityRecordDate,
+		ActivityDailyPresenceCounter: r.ActivityDailyPresenceCounter,
+		ActivityDayDistance:          r.ActivityDayDistance,
+		ActivityChangeInfo:           changes,
+	})
 }
 
 // Appendix 1 2.10

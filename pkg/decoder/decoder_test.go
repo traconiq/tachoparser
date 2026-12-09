@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -1378,5 +1379,132 @@ func TestDecodeVuOverviewSecondGen(t *testing.T) {
 		if !reflect.DeepEqual(testCase.expected, *ii) {
 			t.Fatalf("vu overview 2nd gen failure: %v should be %v", ii, testCase.expected)
 		}
+	}
+}
+
+func activityChangeInfoWord(driver, team, cardPresent bool, workType byte, minutes int) ActivityChangeInfo {
+	var v uint16
+	if !driver {
+		v |= 0x8000
+	}
+	if team {
+		v |= 0x4000
+	}
+	if !cardPresent {
+		v |= 0x2000
+	}
+	v |= uint16(workType&0x03) << 11
+	v |= uint16(minutes & 0x07FF)
+	return ActivityChangeInfo{byte(v >> 8), byte(v)}
+}
+
+func TestActivityChangeInfoDecodeCard(t *testing.T) {
+	t.Run("inserted card keeps crew semantics and omits helpers", func(t *testing.T) {
+		aci := activityChangeInfoWord(true, true, true, 3, 95)
+		raw := aci.Decode()
+		card := aci.DecodeCard()
+
+		if !raw.Driver || !raw.Team || !raw.CardPresent || raw.WorkType != 3 || raw.Minutes != 95 {
+			t.Fatalf("Decode() = %+v", raw)
+		}
+		if card.ActivityKnown != nil || card.WorkTypeRelevant != nil {
+			t.Fatalf("DecodeCard() helpers should be omitted while inserted: %+v", card)
+		}
+		if known, ok := raw.CardActivityKnown(); ok || known {
+			t.Fatalf("CardActivityKnown() = (%v, %v), want (false, false)", known, ok)
+		}
+		if !raw.CardWorkTypeRelevant() {
+			t.Fatal("CardWorkTypeRelevant() = false, want true while card inserted")
+		}
+
+		data, err := json.Marshal(aci)
+		if err != nil {
+			t.Fatalf("MarshalJSON: %v", err)
+		}
+		if got := string(data); got != `{"driver":true,"team":true,"card_present":true,"work_type":3,"minutes":95}` {
+			t.Fatalf("VU/raw MarshalJSON = %s", got)
+		}
+	})
+
+	t.Run("withdrawn unknown period exposes activity_known=false", func(t *testing.T) {
+		// p=1, c=0, aa=0 (rest bits present but not relevant), minutes=640
+		aci := activityChangeInfoWord(true, false, false, 0, 640)
+		raw := aci.Decode()
+		card := aci.DecodeCard()
+
+		if raw.CardPresent || raw.Team || raw.WorkType != 0 || raw.Minutes != 640 {
+			t.Fatalf("Decode() = %+v", raw)
+		}
+		if card.ActivityKnown == nil || *card.ActivityKnown {
+			t.Fatalf("ActivityKnown = %v, want false", card.ActivityKnown)
+		}
+		if card.WorkTypeRelevant == nil || *card.WorkTypeRelevant {
+			t.Fatalf("WorkTypeRelevant = %v, want false", card.WorkTypeRelevant)
+		}
+		if known, ok := raw.CardActivityKnown(); !ok || known {
+			t.Fatalf("CardActivityKnown() = (%v, %v), want (false, true)", known, ok)
+		}
+		if raw.CardWorkTypeRelevant() {
+			t.Fatal("CardWorkTypeRelevant() = true, want false for UNKNOWN withdrawn period")
+		}
+	})
+
+	t.Run("withdrawn known manual entry exposes activity_known=true", func(t *testing.T) {
+		// p=1, c=1 (KNOWN), aa=2 (WORK), minutes=735 — solo driver manual entry
+		aci := activityChangeInfoWord(true, true, false, 2, 735)
+		card := aci.DecodeCard()
+
+		if card.ActivityKnown == nil || !*card.ActivityKnown {
+			t.Fatalf("ActivityKnown = %v, want true", card.ActivityKnown)
+		}
+		if card.WorkTypeRelevant == nil || !*card.WorkTypeRelevant {
+			t.Fatalf("WorkTypeRelevant = %v, want true", card.WorkTypeRelevant)
+		}
+		if card.WorkType != 2 || card.Minutes != 735 || !card.Team {
+			t.Fatalf("DecodeCard() = %+v", card)
+		}
+		// Team remains the raw c bit for backward compatibility with consumers
+		// that already treat team==true as KNOWN while the card is withdrawn.
+	})
+}
+
+func TestCardActivityDailyRecordMarshalJSONUsesCardSemantics(t *testing.T) {
+	rec := CardActivityDailyRecord{
+		ActivityChangeInfo: []ActivityChangeInfo{
+			activityChangeInfoWord(true, true, true, 3, 100),  // inserted crew driving
+			activityChangeInfoWord(true, false, false, 0, 200), // withdrawn UNKNOWN
+			activityChangeInfoWord(true, true, false, 1, 300),  // withdrawn KNOWN availability
+		},
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+	var parsed struct {
+		ActivityChangeInfo []map[string]any `json:"activity_change_info"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if len(parsed.ActivityChangeInfo) != 3 {
+		t.Fatalf("len(activity_change_info) = %d", len(parsed.ActivityChangeInfo))
+	}
+
+	inserted := parsed.ActivityChangeInfo[0]
+	if _, ok := inserted["activity_known"]; ok {
+		t.Fatalf("inserted record should omit activity_known: %v", inserted)
+	}
+	if inserted["team"] != true || inserted["work_type"] != float64(3) {
+		t.Fatalf("inserted record = %v", inserted)
+	}
+
+	unknown := parsed.ActivityChangeInfo[1]
+	if unknown["activity_known"] != false || unknown["work_type_relevant"] != false {
+		t.Fatalf("unknown withdrawn record = %v", unknown)
+	}
+
+	known := parsed.ActivityChangeInfo[2]
+	if known["activity_known"] != true || known["work_type_relevant"] != true || known["work_type"] != float64(1) {
+		t.Fatalf("known withdrawn record = %v", known)
 	}
 }

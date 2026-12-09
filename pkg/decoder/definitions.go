@@ -2183,7 +2183,20 @@ type ExtendedSerialNumberSecondGen struct {
 type MonthYear BCDString // helper type for json marshaling
 
 func (my MonthYear) IsUnset() bool {
-	return (my[0] == 0x00 && my[1] == 0x00) || (my[0] == 0xff && my[1] == 0xff)
+	if len(my) == 0 {
+		return true
+	}
+	allZero := true
+	allFF := true
+	for _, b := range my {
+		if b != 0x00 {
+			allZero = false
+		}
+		if b != 0xff {
+			allFF = false
+		}
+	}
+	return allZero || allFF
 }
 
 func (my MonthYear) Decode() (month int, year int) {

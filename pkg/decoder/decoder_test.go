@@ -1477,7 +1477,7 @@ func TestMonthYearUnsetNoWarn(t *testing.T) {
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(origOut)
 
-	for _, my := range []MonthYear{{0xff, 0xff}, {0x00, 0x00}} {
+	for _, my := range []MonthYear{nil, {}, {0xff, 0xff}, {0x00, 0x00}} {
 		m, y := my.Decode()
 		if m != 0 || y != 0 {
 			t.Fatalf("Decode(%x) = (%d, %d), want (0, 0)", my, m, y)
